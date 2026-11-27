@@ -312,7 +312,7 @@ def main():
             wdt = font.text_width(face, scale, text)
             page.text(font, face, scale, cx - wdt / 2.0, baseline, text, color)
 
-    out_dir = os.path.join(HERE, "output")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or os.path.join(HERE, "output")
     os.makedirs(out_dir, exist_ok=True)
     png = png_bytes(W, H, page.buf)
     out_path = os.path.join(out_dir, "entry.png")
