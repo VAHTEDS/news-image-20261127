@@ -1,338 +1,325 @@
 #!/usr/bin/env python3
-"""Sum up 27 November 2026's world news in one image.
+"""Render the 27 November 2026 world-news poster.
 
-Reads six verified stories from news.json and renders a one-page
-newspaper-style poster to output/entry.png (and to /output/entry.png when
-that directory is writable).
+Reads the six verified stories from news.json and draws a one-page
+newspaper-style poster to output/entry.png (683x1024, standard library
+only: no third-party packages, no network, no secrets).
 
-Standard library only: no third-party packages, no network, no secrets.
-The glyphs in font.json are antialiased masks extracted at build time from
-a system TrueType font by tools/make_font.py; this program only scales and
-stamps them, and writes the PNG with zlib + struct. The run is fully
-deterministic: the same input bytes always produce the same output bytes.
-
-Run:  python3 main.py
+Text is drawn from the glyph masks in font.json. Each glyph is a
+grayscale mask (one byte per pixel, w x cell_height) stored as base64
+zlib data, with a left side bearing (x) and an advance width (adv).
+Glyphs are rescaled to the size each text role needs with an
+area-averaged downscale, then alpha-blended onto the page.
 """
 
 import base64
 import json
 import os
 import struct
-import sys
 import zlib
+from datetime import date
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.abspath(__file__))
 
+# Page geometry.
 W, H = 683, 1024
-MARGIN = 41
-CW = W - 2 * MARGIN  # content width
+MX = 30                      # side margin
+CW = W - 2 * MX              # content width
 
-PAPER = (250, 247, 242)
-INK = (26, 26, 26)
-MUTED = (96, 93, 88)
-HAIRLINE = (216, 213, 206)
-ACCENT = (178, 34, 34)
+# Palette.
+BG = (253, 248, 241)         # warm paper
+INK = (30, 28, 25)           # near-black text
+GRAY = (118, 112, 102)       # secondary text
+RULE = (198, 190, 180)       # hairlines
+RED = (176, 32, 32)          # masthead rule
 WHITE = (255, 255, 255)
 
-MASTER_SIZE = 80  # font.json glyphs were rendered at this size
-
-
-# ---------------------------------------------------------------- font ----
-
-def _scale_1d(values, n_out):
-    """Area-average resample of a 1-D row of floats to n_out samples."""
-    n_in = len(values)
-    out = []
-    for i in range(n_out):
-        x0 = i * n_in / n_out
-        x1 = (i + 1) * n_in / n_out
-        total = 0.0
-        j0 = int(x0)
-        j1 = int(x1)
-        for j in range(j0, min(n_in, j1 + 1)):
-            w = min(x1, j + 1) - max(x0, j)
-            if w > 0:
-                total += values[j] * w
-        out.append(total / (x1 - x0))
-    return out
-
-
-def scale_mask(src, w, h, tw, th):
-    """Area-average downscale of an 8-bit mask (bytes, w x h) to tw x th."""
-    rows = []
-    for y in range(h):
-        row = [src[y * w + x] for x in range(w)]
-        rows.append(_scale_1d(row, tw))
-    out = bytearray(tw * th)
-    for x in range(tw):
-        col = [rows[y][x] for y in range(h)]
-        scol = _scale_1d(col, th)
-        for y in range(th):
-            out[y * tw + x] = int(scol[y] + 0.5)
-    return bytes(out)
+# Outlets named in the footer line.
+FOOTER_OUTLETS = ["Reuters", "AP", "CNN", "WSJ", "Dawn", "CNA", "1News"]
+SUBTITLE = "Six stories that defined the day"
 
 
 class Font:
-    def __init__(self, data):
-        self.cell_h = data["cell_height"]
-        self.ascent = data["ascent"]
-        self.sets = {"regular": data["regular"], "bold": data["bold"]}
-        self._raw = {}
-        self._scaled = {}
+    """Glyph masks from font.json, with an area-averaged rescale cache."""
 
-    def _raw_mask(self, ch, weight):
-        key = (ch, weight)
-        if key not in self._raw:
-            g = self.sets[weight].get(ch) or self.sets[weight]["?"]
-            raw = zlib.decompress(base64.b64decode(g["data"])) if g["data"] else b""
-            self._raw[key] = (g, raw)
-        return self._raw[key]
+    def __init__(self, path):
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.cell = data["cell_height"]     # glyph bitmap height, source units
+        self.ascent = data["ascent"]       # rows above the baseline
+        self.faces = data
+        self._raw = {}                     # (face, ch) -> (w, x, adv, bytes)
+        self._scaled = {}                  # (face, ch, scale) -> (ow, oh, bytes)
 
-    def scaled(self, ch, weight, size):
-        """Return (width, height, mask, x_offset, advance) at the given size."""
-        key = (ch, weight, size)
-        hit = self._scaled.get(key)
-        if hit is not None:
-            return hit
-        g, raw = self._raw_mask(ch, weight)
-        s = size / MASTER_SIZE
-        tw = max(1, round(g["w"] * s))
-        th = max(1, round(self.cell_h * s))
-        if g["w"] == 0 or not raw:
-            mask = b""
-        else:
-            mask = scale_mask(raw, g["w"], self.cell_h, tw, th)
-        out = (tw, th, mask, round(g["x"] * s), g["adv"] * s)
-        self._scaled[key] = out
-        return out
+    def glyph(self, face, ch):
+        key = (face, ch)
+        got = self._raw.get(key)
+        if got is not None:
+            return got
+        g = self.faces[face].get(ch)
+        if g is None:
+            g = self.faces[face][" "]
+        raw = zlib.decompress(base64.b64decode(g["data"])) if g["data"] else b""
+        got = (g["w"], g["x"], g["adv"], raw)
+        self._raw[key] = got
+        return got
 
-    def ascent_px(self, size):
-        return round(self.ascent * size / MASTER_SIZE)
+    def scaled(self, face, ch, scale):
+        """Return (ow, oh, mask) for a glyph rescaled to `scale`.
 
-    def measure(self, text, weight, size):
+        Each output pixel holds the average source value over the source
+        rectangle it covers, so strokes keep their weight when scaled
+        down instead of dropping out.
+        """
+        key = (face, ch, round(scale, 4))
+        got = self._scaled.get(key)
+        if got is not None:
+            return got
+        w, _x, _adv, raw = self.glyph(face, ch)
+        ow = max(1, int(round(w * scale)))
+        oh = max(1, int(round(self.cell * scale)))
+        acc = [0.0] * (ow * oh)
+        if raw:
+            s = scale
+            s2 = s * s
+            inv = 1.0 / s
+            for sy in range(self.cell):
+                row = raw[sy * w:(sy + 1) * w]
+                y0f = sy * s
+                oy0 = int(y0f)
+                oy1 = int(y0f + s)
+                for sx in range(w):
+                    v = row[sx]
+                    if not v:
+                        continue
+                    x0f = sx * s
+                    ox0 = int(x0f)
+                    ox1 = int(x0f + s)
+                    for oy in range(oy0, min(oy1, oh - 1) + 1):
+                        yo0 = oy * inv
+                        ovy = min(sy + 1, yo0 + inv) - max(sy, yo0)
+                        if ovy <= 0:
+                            continue
+                        base = oy * ow
+                        for ox in range(ox0, min(ox1, ow - 1) + 1):
+                            xo0 = ox * inv
+                            ovx = min(sx + 1, xo0 + inv) - max(sx, xo0)
+                            if ovx <= 0:
+                                continue
+                            acc[base + ox] += v * ovx * ovy * s2
+        out = bytes(255 if a >= 255 else int(a + 0.5) for a in acc)
+        got = (ow, oh, out)
+        self._scaled[key] = got
+        return got
+
+    def text_width(self, face, scale, text):
         total = 0.0
         for ch in text:
-            total += self.scaled(ch, weight, size)[4]
+            total += self.glyph(face, ch)[2] * scale
         return total
 
-    def draw(self, cv, x, baseline_y, text, weight, size, fg, bg):
-        """Draw text left-aligned; returns the pen x after the last glyph."""
-        asc = self.ascent_px(size)
-        for ch in text:
-            tw, th, mask, xoff, adv = self.scaled(ch, weight, size)
-            if mask:
-                stamp(cv, mask, tw, th, round(x + xoff), baseline_y - asc, fg, bg)
-            x += adv
-        return x
 
-
-# -------------------------------------------------------------- canvas ----
-
-_lut_cache = {}
-
-
-def _lut(fg, bg):
-    key = (fg, bg)
-    lut = _lut_cache.get(key)
-    if lut is None:
-        lut = tuple(
-            tuple((fg[c] * a + bg[c] * (255 - a)) // 255 for a in range(256))
-            for c in range(3)
-        )
-        _lut_cache[key] = lut
-    return lut
-
-
-def stamp(cv, mask, mw, mh, x, y, fg, bg):
-    l0, l1, l2 = _lut(fg, bg)
-    f0, f1, f2 = fg
-    c0 = max(0, -x)
-    c1 = min(mw, W - x)
-    for r in range(mh):
-        cy = y + r
-        if cy < 0 or cy >= H:
-            continue
-        row = r * mw
-        base = (cy * W + x) * 3
-        for c in range(c0, c1):
-            a = mask[row + c]
-            if not a:
-                continue
-            o = base + c * 3
-            if a == 255:
-                cv[o] = f0
-                cv[o + 1] = f1
-                cv[o + 2] = f2
-            else:
-                cv[o] = l0[a]
-                cv[o + 1] = l1[a]
-                cv[o + 2] = l2[a]
-
-
-def fill_rect(cv, x, y, w, h, color):
-    row = bytes(color) * w
-    for yy in range(y, y + h):
-        base = (yy * W + x) * 3
-        cv[base:base + w * 3] = row
-
-
-def wrap(text, weight, size, max_w, font):
-    words = text.split(" ")
+def wrap(font, face, scale, text, max_w):
+    """Greedy word wrap; returns a list of lines that fit max_w."""
     lines = []
     cur = ""
-    for wd in words:
-        trial = wd if not cur else cur + " " + wd
-        if font.measure(trial, weight, size) <= max_w or not cur:
+    for word in text.split(" "):
+        trial = word if not cur else cur + " " + word
+        if not cur or font.text_width(face, scale, trial) <= max_w:
             cur = trial
         else:
             lines.append(cur)
-            cur = wd
+            cur = word
     if cur:
         lines.append(cur)
     return lines
 
 
-def write_png(path, w, h, rgb):
+class Page:
+    """An RGB canvas with rectangle, glyph-blit and text drawing."""
+
+    def __init__(self):
+        self.buf = bytearray(bytes(BG) * (W * H))
+
+    def rect(self, x, y, w, h, color):
+        x0 = max(0, int(x))
+        y0 = max(0, int(y))
+        x1 = min(W, int(x + w))
+        y1 = min(H, int(y + h))
+        if x1 <= x0 or y1 <= y0:
+            return
+        row = bytes(color) * (x1 - x0)
+        for yy in range(y0, y1):
+            off = (yy * W + x0) * 3
+            self.buf[off:off + len(row)] = row
+
+    def blit(self, x, y, ow, oh, mask, color):
+        for my in range(oh):
+            py = y + my
+            if py < 0 or py >= H:
+                continue
+            row = my * ow
+            for mx in range(ow):
+                a = mask[row + mx]
+                if not a:
+                    continue
+                px = x + mx
+                if px < 0 or px >= W:
+                    continue
+                off = (py * W + px) * 3
+                if a >= 255:
+                    self.buf[off] = color[0]
+                    self.buf[off + 1] = color[1]
+                    self.buf[off + 2] = color[2]
+                else:
+                    inv = 255 - a
+                    self.buf[off] = (color[0] * a + self.buf[off] * inv) // 255
+                    self.buf[off + 1] = (color[1] * a + self.buf[off + 1] * inv) // 255
+                    self.buf[off + 2] = (color[2] * a + self.buf[off + 2] * inv) // 255
+
+    def text(self, font, face, scale, x, baseline, text, color):
+        pen = float(x)
+        top = int(round(baseline - font.ascent * scale))
+        for ch in text:
+            _w, xoff, adv, _raw = font.glyph(face, ch)
+            ow, oh, mask = font.scaled(face, ch, scale)
+            self.blit(int(round(pen + xoff * scale)), top, ow, oh, mask, color)
+            pen += adv * scale
+
+
+def plan(font, stories, date_line, footer_lines, f):
+    """Lay out the whole page at fit factor f.
+
+    Returns (ops, total_height). Ops are draw instructions the caller
+    executes on a Page; keeping layout separate from drawing lets the
+    fit loop measure before it commits to rendering.
+    """
+    ops = []
+    y = 22.0
+    ops.append(("rect", MX, y, CW, 3, RED))
+    y += 3.0 + 13.0
+
+    ms = 0.72 * f
+    ops.append(("ctext", "bold", ms, W / 2.0, y + 75 * ms, "WORLD NEWS", INK))
+    y += 94 * ms + 10.0
+
+    ds = 0.26 * f
+    ops.append(("ctext", "regular", ds, W / 2.0, y + 75 * ds, date_line, INK))
+    y += 94 * ds + 8.0
+
+    ss = 0.22 * f
+    ops.append(("ctext", "regular", ss, W / 2.0, y + 75 * ss, SUBTITLE, GRAY))
+    y += 94 * ss + 10.0
+
+    ops.append(("rect", MX, y, CW, 1, RULE))
+    y += 1.0 + 14.0
+
+    for st in stories:
+        tag = st["tag"]
+        ts = 0.20 * f
+        chip_w = font.text_width("bold", ts, tag) + 16.0
+        ops.append(("rect", MX, y, chip_w, 21.0 * f, tuple(st["color"])))
+        ops.append(("text", "bold", ts, MX + 8.0, y + 15.0 * f, tag, WHITE))
+        y += 21.0 * f + 8.0
+
+        hs = 0.235 * f
+        for ln in wrap(font, "bold", hs, st["headline"], CW):
+            ops.append(("text", "bold", hs, MX, y + 75 * hs, ln, INK))
+            y += 27.0 * f
+        y += 5.0
+
+        bs = 0.185 * f
+        for ln in wrap(font, "regular", bs, st["summary"], CW):
+            ops.append(("text", "regular", bs, MX, y + 75 * bs, ln, INK))
+            y += 21.0 * f
+        y += 4.0
+
+        rs = 0.18 * f
+        for ln in wrap(font, "regular", rs, "Sources: " + st["sources"], CW):
+            ops.append(("text", "regular", rs, MX, y + 75 * rs, ln, GRAY))
+            y += 19.0 * f
+        y += 10.0
+        ops.append(("rect", MX, y, CW, 1, RULE))
+        y += 1.0 + 10.0
+
+    y += 4.0
+    ops.append(("rect", MX, y, CW, 1, RULE))
+    y += 1.0 + 6.0
+    fs = 0.19 * f
+    for ln in footer_lines:
+        ops.append(("ctext", "regular", fs, W / 2.0, y + 75 * fs, ln, GRAY))
+        y += 20.0 * f
+    return ops, y
+
+
+def png_bytes(w, h, buf):
+    """Encode an RGB buffer as a deterministic PNG (filter 0, zlib 9)."""
+    raw = bytearray()
+    stride = w * 3
+    for yy in range(h):
+        raw.append(0)
+        raw += buf[yy * stride:(yy + 1) * stride]
+
     def chunk(tag, data):
         out = struct.pack(">I", len(data)) + tag + data
         return out + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
-    raw = b"".join(b"\x00" + rgb[y * w * 3:(y + 1) * w * 3] for y in range(h))
-    png = b"\x89PNG\r\n\x1a\n"
-    png += chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-    png += chunk(b"IDAT", zlib.compress(raw, 9))
-    png += chunk(b"IEND", b"")
-    with open(path, "wb") as f:
-        f.write(png)
-    return len(png)
-
-
-# -------------------------------------------------------------- layout ----
-
-PRESETS = [
-    # headline, headline_lh, summary, summary_lh, sources, chip
-    (21, 27, 15, 21, 12, 21),
-    (20, 25, 15, 20, 12, 20),
-    (19, 24, 14, 19, 11, 19),
-]
-
-
-def layout_stories(font, stories, preset):
-    hl, hl_lh, sm, sm_lh, src, chip_h = preset
-    blocks = []
-    total = 0
-    for st in stories:
-        head_lines = wrap(st["headline"], "bold", hl, CW, font)
-        sum_lines = wrap(st["summary"], "regular", sm, CW, font)
-        h = chip_h + 6 + len(head_lines) * hl_lh + 4
-        h += len(sum_lines) * sm_lh + 4 + src + 2
-        blocks.append((head_lines, sum_lines, h))
-        total += h
-    total += 19 * (len(stories) - 1)  # divider + gaps between stories
-    return blocks, total
-
-
-def render(font, news):
-    cv = bytearray(bytes(PAPER) * (W * H))
-    stories = news["stories"]
-
-    # Header.
-    fill_rect(cv, MARGIN, 30, CW, 3, ACCENT)
-    y = 47
-    title = "WORLD NEWS"
-    tw = font.measure(title, "bold", 45)
-    font.draw(cv, (W - tw) / 2, y + font.ascent_px(45), title, "bold", 45, INK, PAPER)
-    y += font.ascent_px(45) + 14
-    date_line = "Friday, 27 November 2026"
-    tw = font.measure(date_line, "regular", 16)
-    font.draw(cv, (W - tw) / 2, y + font.ascent_px(16), date_line, "regular", 16, INK, PAPER)
-    y += font.ascent_px(16) + 7
-    kicker = "Six stories that defined the day"
-    tw = font.measure(kicker, "regular", 15)
-    font.draw(cv, (W - tw) / 2, y + font.ascent_px(15), kicker, "regular", 15, MUTED, PAPER)
-    y += font.ascent_px(15) + 14
-    fill_rect(cv, MARGIN, y, CW, 1, HAIRLINE)
-    y += 1 + 18
-
-    # Stories: pick the first preset that fits above the footer.
-    footer_reserve = 64
-    for preset in PRESETS:
-        blocks, total = layout_stories(font, stories, preset)
-        if y + total <= H - footer_reserve:
-            break
-    hl, hl_lh, sm, sm_lh, src, chip_h = preset
-
-    for i, st in enumerate(stories):
-        if i:
-            fill_rect(cv, MARGIN, y, CW, 1, HAIRLINE)
-            y += 1 + 18
-        head_lines, sum_lines, _h = blocks[i]
-        # Tag chip.
-        tag = st["tag"]
-        tag_w = font.measure(tag, "bold", 13)
-        chip_w = int(tag_w + 17)
-        color = tuple(st["color"])
-        fill_rect(cv, MARGIN, y, chip_w, chip_h, color)
-        font.draw(
-            cv, MARGIN + 9, y + (chip_h + font.ascent_px(13)) // 2 - 2,
-            tag, "bold", 13, WHITE, color,
-        )
-        y += chip_h + 6
-        # Headline.
-        for line in head_lines:
-            font.draw(cv, MARGIN, y + font.ascent_px(hl), line, "bold", hl, INK, PAPER)
-            y += hl_lh
-        y += 4
-        # Summary.
-        for line in sum_lines:
-            font.draw(cv, MARGIN, y + font.ascent_px(sm), line, "regular", sm, INK, PAPER)
-            y += sm_lh
-        y += 4
-        # Sources.
-        src_line = "Sources: " + st["sources"]
-        font.draw(cv, MARGIN, y + font.ascent_px(src), src_line, "regular", src, MUTED, PAPER)
-        y += src + 2
-
-    # Footer.
-    fy = H - 58
-    fill_rect(cv, MARGIN, fy, CW, 1, HAIRLINE)
-    foot1 = "All stories verified against reporting from Reuters, AP,"
-    foot2 = "CNN, WSJ, Dawn, CNA and 1News  |  27 November 2026"
-    for j, line in enumerate((foot1, foot2)):
-        tw = font.measure(line, "regular", 12)
-        font.draw(
-            cv, (W - tw) / 2, fy + 10 + j * 16 + font.ascent_px(12),
-            line, "regular", 12, MUTED, PAPER,
-        )
-    return cv
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + chunk(b"IEND", b"")
+    )
 
 
 def main():
-    with open(os.path.join(ROOT, "news.json"), encoding="utf-8") as f:
-        news = json.load(f)
-    with open(os.path.join(ROOT, "font.json"), encoding="utf-8") as f:
-        font = Font(json.load(f))
+    with open(os.path.join(HERE, "news.json"), "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    day = date.fromisoformat(data["date"])
+    date_line = day.strftime("%A, %d %B %Y")
+    footer_date = day.strftime("%d %B %Y")
+    # Two deliberate footer lines: the outlets on one line, the date on
+    # its own line, so the date is never split across a wrap.
+    footer_lines = [
+        "All stories verified against reporting from "
+        + ", ".join(FOOTER_OUTLETS[:-1])
+        + " and "
+        + FOOTER_OUTLETS[-1],
+        footer_date,
+    ]
+    stories = data["stories"]
 
-    cv = render(font, news)
+    font = Font(os.path.join(HERE, "font.json"))
 
-    out_dir = os.path.join(ROOT, "output")
+    f = 1.0
+    ops, total = plan(font, stories, date_line, footer_lines, f)
+    while total > 1016.0 and f > 0.50:
+        f = round(f - 0.02, 4)
+        ops, total = plan(font, stories, date_line, footer_lines, f)
+
+    page = Page()
+    for op in ops:
+        kind = op[0]
+        if kind == "rect":
+            _k, x, y, w, h, color = op
+            page.rect(x, y, w, h, color)
+        elif kind == "text":
+            _k, face, scale, x, baseline, text, color = op
+            page.text(font, face, scale, x, baseline, text, color)
+        elif kind == "ctext":
+            _k, face, scale, cx, baseline, text, color = op
+            wdt = font.text_width(face, scale, text)
+            page.text(font, face, scale, cx - wdt / 2.0, baseline, text, color)
+
+    out_dir = os.path.join(HERE, "output")
     os.makedirs(out_dir, exist_ok=True)
-    local_path = os.path.join(out_dir, "entry.png")
-    nbytes = write_png(local_path, W, H, bytes(cv))
-
-    abs_path = "/output/entry.png"
-    try:
-        os.makedirs("/output", exist_ok=True)
-        write_png(abs_path, W, H, bytes(cv))
-    except OSError:
-        abs_path = None
-
-    print(json.dumps({
-        "width": W, "height": H, "bytes": nbytes,
-        "stories": len(news["stories"]), "local": local_path,
-        "absolute": abs_path,
-    }))
+    png = png_bytes(W, H, page.buf)
+    out_path = os.path.join(out_dir, "entry.png")
+    with open(out_path, "wb") as fh:
+        fh.write(png)
+    print("wrote %s (%d bytes, fit factor %.2f)" % (out_path, len(png), f))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
